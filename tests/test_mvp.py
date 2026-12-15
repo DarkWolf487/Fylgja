@@ -1,10 +1,14 @@
 import json
 import os
 from pathlib import Path
+import queue
+import sqlite3
 import socket
 import tempfile
+import threading
 import time
 import unittest
+from types import SimpleNamespace
 
 from fylgja.audit import AuditService
 from fylgja.chat import ChatService
@@ -12,6 +16,7 @@ from fylgja.core.context import ApplicationContext
 from fylgja.database import connect, migrate
 from fylgja.development import DevelopmentEngine, DevelopmentError
 from fylgja.execution import ExecutionError, ExecutionRunner
+from fylgja.gui.main_window import FylgjaWindow
 from fylgja.memory import MemoryService
 from fylgja.models import LlamaCppAdapter, ModelAdapterError, ModelRegistry
 from fylgja.vault import CreatorVault, VaultError
@@ -166,6 +171,192 @@ class VaultIsolationTests(unittest.TestCase):
         (data_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "must be separate"):
             ApplicationContext(data_dir)
+
+
+class ThreadedDatabaseTests(BaseTest):
+    def _run_workers(self, count, operation):
+        errors = []
+        errors_lock = threading.Lock()
+
+        def run(index):
+            try:
+                operation(index)
+            except Exception as exc:
+                with errors_lock:
+                    errors.append(exc)
+
+        workers = [
+            threading.Thread(target=run, args=(index,))
+            for index in range(count)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=10)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+
+    def test_background_memory_and_audit_writes(self):
+        conversation_id = self.ctx.memory.create_conversation("Threaded")
+
+        def write(index):
+            self.ctx.memory.create_memory(f"worker memory {index}", "test")
+            self.ctx.memory.add_message(conversation_id, "user", f"message {index}")
+            self.ctx.audit.record("test", "worker", "write", str(index), "ok")
+
+        self._run_workers(8, write)
+        self.assertEqual(len(self.ctx.memory.get_conversation(conversation_id)["messages"]), 8)
+        self.assertEqual(len(self.ctx.memory.list_memories()), 8)
+        events = self.ctx.audit.list(100)
+        self.assertEqual(sum(row["actor"] == "worker" for row in events), 8)
+
+    def test_concurrent_chat_persists_both_messages_and_audit(self):
+        conversation_id = self.ctx.memory.create_conversation("Concurrent")
+        barrier = threading.Barrier(8)
+
+        class LocalTestModel:
+            def generate(inner_self, prompt, metadata):
+                self.ctx.audit.record("model", "worker", "generate", prompt, "ok")
+                return {"ok": True, "text": f"reply:{prompt}"}
+
+        self.ctx.chat.active_model_id = "local-test"
+        self.ctx.chat.model_registry = LocalTestModel()
+        results = []
+        results_lock = threading.Lock()
+
+        def send(index):
+            barrier.wait(timeout=5)
+            result = self.ctx.chat.send(conversation_id, f"prompt-{index}")
+            with results_lock:
+                results.append(result)
+
+        self._run_workers(8, send)
+        self.assertEqual(sum(result["ok"] for result in results), 8)
+        messages = self.ctx.memory.get_conversation(conversation_id)["messages"]
+        self.assertEqual(sum(row["role"] == "user" for row in messages), 8)
+        self.assertEqual(sum(row["role"] == "assistant" for row in messages), 8)
+        self.assertEqual(
+            self.ctx.connection.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE action = 'generate'"
+            ).fetchone()[0],
+            8,
+        )
+
+    def test_background_memory_survives_restart(self):
+        conversation_id = self.ctx.memory.create_conversation("Restart worker")
+        self._run_workers(
+            1,
+            lambda _index: (
+                self.ctx.memory.create_memory("persistent worker memory", "test"),
+                self.ctx.memory.add_message(
+                    conversation_id, "user", "persistent worker message"
+                ),
+            ),
+        )
+        self.ctx.close()
+        reopened = ApplicationContext(self.root / "data")
+        try:
+            self.assertEqual(
+                reopened.memory.get_conversation(conversation_id)["messages"][0][
+                    "content"
+                ],
+                "persistent worker message",
+            )
+            self.assertEqual(
+                reopened.memory.search("persistent worker")[0]["content"],
+                "persistent worker memory",
+            )
+        finally:
+            reopened.close()
+
+    def test_transaction_rolls_back_after_exception(self):
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with self.ctx.connection:
+                self.ctx.connection.execute(
+                    "INSERT INTO memories(content, category, created_at, updated_at) "
+                    "VALUES (?, ?, datetime('now'), datetime('now'))",
+                    ("must rollback", "test"),
+                )
+                raise RuntimeError("rollback")
+        self.assertEqual(
+            self.ctx.connection.execute(
+                "SELECT COUNT(*) FROM memories WHERE content = ?",
+                ("must rollback",),
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_sqlite_cursor_cannot_escape_its_thread(self):
+        cursor = self.ctx.connection.execute("SELECT 1")
+        errors = []
+
+        def fetch_from_other_thread():
+            try:
+                cursor.fetchone()
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=fetch_from_other_thread)
+        worker.start()
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], sqlite3.ProgrammingError)
+
+    def test_vault_revision_metadata_written_from_worker(self):
+        self.ctx.vault.setup_passphrase("threaded vault test passphrase")
+        errors = []
+
+        def create_document():
+            try:
+                self.ctx.vault.create_document("worker-vault.txt", "worker content")
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=create_document)
+        worker.start()
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertTrue(self.ctx.vault.verify_integrity()[0])
+        revision = self.ctx.connection.execute(
+            "SELECT sha256, current FROM vault_revisions WHERE document_id = ?",
+            ("worker-vault.txt",),
+        ).fetchone()
+        self.assertEqual(revision["current"], 1)
+
+    def test_gui_worker_exception_is_delivered_on_main_thread(self):
+        class BrokenChat:
+            @staticmethod
+            def send(conversation_id, content):
+                raise RuntimeError("database worker failure")
+
+        window = FylgjaWindow.__new__(FylgjaWindow)
+        window.context = SimpleNamespace(chat=BrokenChat())
+        window._chat_results = queue.Queue()
+        window._chat_workers = set()
+        window._chat_workers_lock = threading.Lock()
+        window._closing = True
+        ui_thread = threading.get_ident()
+        delivered = []
+        window.finish_chat = lambda result: delivered.append(
+            (threading.get_ident(), result)
+        )
+        worker = threading.Thread(
+            target=window._run_chat_worker,
+            args=(1, "hello"),
+        )
+        worker.start()
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        window.root = SimpleNamespace(
+            after=lambda *args: self.fail("closed GUI should not reschedule polling")
+        )
+        window._drain_chat_results()
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0][0], ui_thread)
+        self.assertFalse(delivered[0][1]["ok"])
+        self.assertIn("database worker failure", delivered[0][1]["error"])
 
 
 class MemoryChatTests(BaseTest):

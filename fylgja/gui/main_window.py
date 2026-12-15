@@ -1,4 +1,5 @@
 import json
+import queue
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -10,6 +11,10 @@ from fylgja.config import save_config
 class FylgjaWindow:
     def __init__(self, context):
         self.context = context
+        self._chat_results = queue.Queue()
+        self._chat_workers: set[threading.Thread] = set()
+        self._chat_workers_lock = threading.Lock()
+        self._closing = False
         self.root = tk.Tk()
         self.root.title("Fylgja")
         self.root.geometry("1100x720")
@@ -33,11 +38,20 @@ class FylgjaWindow:
         self._build_vault()
         self._build_status()
         self.refresh_status()
+        self.root.after(25, self._drain_chat_results)
 
     def run(self):
         self.root.mainloop()
 
     def close(self):
+        self._closing = True
+        with self._chat_workers_lock:
+            active_workers = [
+                worker for worker in self._chat_workers if worker.is_alive()
+            ]
+        if active_workers:
+            self.root.after(50, self.close)
+            return
         self.context.close()
         self.root.destroy()
 
@@ -110,6 +124,8 @@ class FylgjaWindow:
         self.chat_view.config(state="disabled")
 
     def send_chat(self):
+        if self._closing:
+            return
         content = self.chat_input.get().strip()
         if not content:
             return
@@ -121,11 +137,40 @@ class FylgjaWindow:
         self.chat_view.insert(tk.END, f"Creator: {content}\n\n")
         self.chat_view.config(state="disabled")
 
-        def worker():
-            result = self.context.chat.send(conversation_id, content)
-            self.root.after(0, lambda: self.finish_chat(result))
+        worker = threading.Thread(
+            target=self._run_chat_worker,
+            args=(conversation_id, content),
+            daemon=True,
+        )
+        with self._chat_workers_lock:
+            self._chat_workers.add(worker)
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            with self._chat_workers_lock:
+                self._chat_workers.discard(worker)
+            self.finish_chat({"ok": False, "error": f"Chat worker failed: {exc}"})
 
-        threading.Thread(target=worker, daemon=True).start()
+    def _run_chat_worker(self, conversation_id: int, content: str) -> None:
+        try:
+            result = self.context.chat.send(conversation_id, content)
+            if not isinstance(result, dict):
+                raise TypeError("Chat service returned an invalid result")
+        except Exception as exc:
+            result = {"ok": False, "error": f"Chat request failed: {exc}"}
+        self._chat_results.put(result)
+        with self._chat_workers_lock:
+            self._chat_workers.discard(threading.current_thread())
+
+    def _drain_chat_results(self) -> None:
+        while True:
+            try:
+                result = self._chat_results.get_nowait()
+            except queue.Empty:
+                break
+            self.finish_chat(result)
+        if not self._closing:
+            self.root.after(25, self._drain_chat_results)
 
     def finish_chat(self, result):
         self.chat_view.config(state="normal")

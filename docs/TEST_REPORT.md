@@ -10,17 +10,18 @@ Command:
 python3 -m unittest discover -s tests -v
 ```
 
-Result after source recovery: 24 tests executed, 24 passed, 0 failed.
+Result after SQLite threading repair: 31 tests executed, 31 passed, 0 failed.
 
 Coverage includes startup, migrations, restart persistence, chat no-model behavior,
 memory update/search, Vault CRUD/import/authorization/symlinks/integrity/revisions/
 lock expiry, model registry success/failure, execution capture/timeouts/path rules,
 audit persistence, development approval/rejection/checkpoint/rollback, workspace
-separation, and socket-disabled core operation.
+separation, socket-disabled core operation, thread-local SQLite connections,
+concurrent chat/message/audit writes, transaction rollback, worker-thread Vault
+metadata, and GUI worker error delivery.
 
 The pre-recovery checkout failed before running test methods because
-`fylgja.vault` was absent. The present result is from rerunning the suite after
-restoring that package.
+`fylgja.vault` was absent; the package was restored before the threading repair.
 
 ## Launch smoke tests
 
@@ -30,6 +31,9 @@ restoring that package.
   PASS (exit 124 is expected for the active GUI event loop).
 - The rebuilt archive checksum verified; the PyInstaller cross-reference included
   `fylgja.vault`.
+- A real Tk GUI chat worker persisted user and assistant messages and rendered the
+  response through the main event loop: PASS. A deterministic local test adapter was
+  used; actual llama.cpp inference was not required for the threading check.
 
 ## Blocked/not tested
 
