@@ -1,7 +1,9 @@
+import json
 import os
 from pathlib import Path
 import socket
 import tempfile
+import time
 import unittest
 
 from fylgja.audit import AuditService
@@ -59,6 +61,9 @@ class VaultTests(BaseTest):
     def test_vault_crud_and_governance(self):
         self.vault.create_document("The Creators Wishes.txt", "seed", True)
         self.assertTrue(self.vault.is_governing("The Creators Wishes.txt"))
+        self.vault.set_governing("The Creators Wishes.txt", False)
+        self.assertFalse(self.vault.is_governing("The Creators Wishes.txt"))
+        self.vault.set_governing("The Creators Wishes.txt", True)
         self.vault.save_document("The Creators Wishes.txt", "new wishes")
         self.vault.rename_document("The Creators Wishes.txt", "Wishes.txt")
         self.assertEqual(self.vault.read_document("Wishes.txt"), "new wishes")
@@ -78,6 +83,8 @@ class VaultTests(BaseTest):
         self.vault.unlock("correct horse battery")
         with self.assertRaises(VaultError):
             self.vault.create_document("../escape.txt")
+        with self.assertRaises(VaultError):
+            self.vault.create_document(r"..\escape.txt")
 
     def test_symlink_rejection(self):
         outside = self.root / "outside.txt"
@@ -91,6 +98,10 @@ class VaultTests(BaseTest):
         self.vault.create_document("policy.txt", "original", True)
         path = self.vault.root / "policy.txt"
         path.write_text("tampered", encoding="utf-8")
+        with self.assertRaises(VaultError):
+            self.vault.read_document("policy.txt")
+        with self.assertRaises(VaultError):
+            self.vault.save_document("policy.txt", "replacement")
         ok, failures = self.vault.verify_integrity()
         self.assertFalse(ok)
         self.assertIn("policy.txt", failures)
@@ -100,6 +111,61 @@ class VaultTests(BaseTest):
         rows = self.ctx.audit.list(100)
         serialized = "\n".join(str(dict(row)) for row in rows)
         self.assertNotIn(passphrase, serialized)
+        auth = self.ctx.vault._auth_row()
+        self.assertNotIn(passphrase, auth["password_hash"])
+        self.assertNotIn(passphrase, auth["salt"])
+
+    def test_revision_history_and_integrity_after_edit(self):
+        self.vault.create_document("notes.txt", "first")
+        self.vault.save_document("notes.txt", "second")
+        revisions = list(
+            self.ctx.connection.execute(
+                """SELECT revision, sha256, current FROM vault_revisions
+                   WHERE document_id = ? ORDER BY revision""",
+                ("notes.txt",),
+            )
+        )
+        self.assertEqual([row["revision"] for row in revisions], [1, 2])
+        self.assertEqual([row["current"] for row in revisions], [0, 1])
+        self.assertTrue(self.vault.verify_integrity()[0])
+
+    def test_vault_files_have_private_permissions(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permission modes are unavailable")
+        self.vault.create_document("private.txt", "private")
+        self.assertEqual(self.vault.root.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(
+            (self.vault.root / "private.txt").stat().st_mode & 0o777,
+            0o600,
+        )
+
+    def test_expired_unlock_rejects_writes(self):
+        self.vault._unlocked_until = time.monotonic() - 1
+        self.assertEqual(self.vault.state, "LOCKED")
+        with self.assertRaises(VaultError):
+            self.vault.create_document("expired.txt")
+
+
+class VaultIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_vault_cannot_overlap_development_workspace(self):
+        data_dir = self.root / "data"
+        data_dir.mkdir()
+        config = {
+            "data_dir": str(data_dir),
+            "vault_dir": str(data_dir / "development" / "vault"),
+            "workspace_dir": str(data_dir / "development"),
+            "database_path": str(data_dir / "fylgja.db"),
+        }
+        (data_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must be separate"):
+            ApplicationContext(data_dir)
 
 
 class MemoryChatTests(BaseTest):

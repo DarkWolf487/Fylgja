@@ -13,13 +13,39 @@ from fylgja.execution import ExecutionRunner
 from fylgja.development import DevelopmentEngine
 
 
+def _paths_overlap(first: Path, second: Path) -> bool:
+    first = first.expanduser().resolve(strict=False)
+    second = second.expanduser().resolve(strict=False)
+    return first.is_relative_to(second) or second.is_relative_to(first)
+
+
 class ApplicationContext:
     def __init__(self, data_dir: Path | None = None):
         self._closed = False
         self.config: AppConfig = load_config(data_dir)
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
+
+        if getattr(sys, "frozen", False):
+            production_root = self.config.data_dir / "packaged-production"
+        else:
+            production_root = Path(os.environ.get(
+                "FYLGJA_PRODUCTION_ROOT",
+                Path(__file__).resolve().parents[2],
+            ))
+        for label, path in (
+            ("development workspace", self.config.workspace_dir),
+            ("production root", production_root),
+        ):
+            if _paths_overlap(self.config.vault_dir, path):
+                raise ValueError(
+                    "Creator Vault and "
+                    f"{label} must be separate, non-overlapping directories"
+                )
+
         self.config.vault_dir.mkdir(parents=True, exist_ok=True)
         self.config.workspace_dir.mkdir(parents=True, exist_ok=True)
+        if getattr(sys, "frozen", False):
+            production_root.mkdir(parents=True, exist_ok=True)
         self.connection = connect(self.config.database_path)
         self.migrations = migrate(self.connection)
         self.audit = AuditService(self.connection)
@@ -43,17 +69,8 @@ class ApplicationContext:
         )
         protected_paths = [
             self.config.vault_dir,
-            Path(os.environ.get(
-                "FYLGJA_PRODUCTION_ROOT",
-                Path(__file__).resolve().parents[2],
-            )),
+            production_root,
         ]
-        if getattr(sys, "frozen", False):
-            production_root = self.config.data_dir / "packaged-production"
-            production_root.mkdir(parents=True, exist_ok=True)
-        else:
-            production_root = protected_paths[1]
-        protected_paths.append(production_root)
         self.runner = ExecutionRunner(
             self.connection,
             self.audit,
