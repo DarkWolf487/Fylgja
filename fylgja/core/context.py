@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 import sys
 
-from fylgja.config import AppConfig, load_config
+from fylgja.config import AppConfig, clear_model_settings, load_config
 from fylgja.database import connect, migrate
 from fylgja.audit import AuditService
 from fylgja.vault import CreatorVault
@@ -112,6 +112,19 @@ class ApplicationContext:
         )
         self.connection.close()
         self._closed = True
+
+    def reset_model_registry(self) -> int:
+        removed = self.models.reset()
+        try:
+            clear_model_settings(self.config)
+        except Exception as exc:
+            self.chat.set_active_model(None)
+            raise RuntimeError(
+                "Model registrations were cleared, but model settings could not "
+                "be persisted"
+            ) from exc
+        self.chat.set_active_model(None)
+        return removed
 
     def status(self) -> dict:
         vault_ok, vault_failures = self.vault.verify_integrity()

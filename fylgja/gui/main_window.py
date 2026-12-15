@@ -194,9 +194,67 @@ class FylgjaWindow:
             side="left", padx=6
         )
         ttk.Button(controls, text="Unload", command=self.unload_model).pack(side="left")
+        ttk.Button(
+            controls,
+            text="Reset registry",
+            command=self.reset_model_registry,
+        ).pack(side="left", padx=6)
         self.model_list = tk.Listbox(tab)
         self.model_list.pack(fill="both", expand=True, padx=8, pady=8)
+        self.model_drop_hint = ttk.Label(
+            tab,
+            text="Use Register .gguf to select a local model.",
+            anchor="center",
+            relief="groove",
+            padding=8,
+        )
+        self.model_drop_hint.pack(fill="x", padx=8, pady=(0, 8))
+        self._enable_model_file_drop()
         self.refresh_models()
+
+    def _enable_model_file_drop(self):
+        try:
+            self.root.tk.call("package", "require", "tkdnd")
+            self.root.tk.call(
+                "tkdnd::drop_target", "register", self.model_drop_hint, "DND_Files"
+            )
+        except tk.TclError:
+            self.model_drop_hint.configure(
+                text="Drag-and-drop support is unavailable; use Register .gguf."
+            )
+            return
+        self.model_drop_hint.configure(text="Drop one or more .gguf files here.")
+        self.model_drop_hint.bind("<<Drop>>", self._drop_model_files)
+
+    def _drop_model_files(self, event):
+        try:
+            paths = self.root.tk.splitlist(event.data)
+        except tk.TclError as exc:
+            messagebox.showerror("Model import failed", str(exc))
+            return "break"
+        self._register_model_files(paths)
+        return "break"
+
+    def _register_model_files(self, paths):
+        errors = []
+        imported = 0
+        for path in paths:
+            try:
+                self.context.models.register(path)
+                imported += 1
+            except Exception as exc:
+                errors.append(f"{path}: {exc}")
+        self.refresh_models()
+        if errors:
+            messagebox.showerror(
+                "Model import failed",
+                "\n".join(errors),
+            )
+        elif imported:
+            messagebox.showinfo(
+                "Model import complete",
+                f"Registered {imported} local GGUF model(s).",
+            )
 
     def refresh_models(self):
         self.model_list.delete(0, tk.END)
@@ -246,6 +304,27 @@ class FylgjaWindow:
         save_config(self.context.config)
         self.context.chat.set_active_model(None)
         self.refresh_status()
+
+    def reset_model_registry(self):
+        if not messagebox.askyesno(
+            "Reset model registry",
+            "Remove all registered models and clear model runtime settings? "
+            "GGUF files on disk will not be deleted.",
+        ):
+            return
+        try:
+            removed = self.context.reset_model_registry()
+        except Exception as exc:
+            messagebox.showerror("Model registry reset failed", str(exc))
+            self.refresh_models()
+            return
+        self.model_list.selection_clear(0, tk.END)
+        self.refresh_models()
+        self.refresh_status()
+        messagebox.showinfo(
+            "Model registry reset",
+            f"Removed {removed} model registration(s). GGUF files were not deleted.",
+        )
 
     def _build_memory(self):
         tab = ttk.Frame(self.notebook)

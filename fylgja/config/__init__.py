@@ -2,6 +2,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import tempfile
 
 
 @dataclass
@@ -65,3 +66,43 @@ def save_config(config: AppConfig) -> None:
     config.data_dir.mkdir(parents=True, exist_ok=True)
     config_path = config.data_dir / "config.json"
     config_path.write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
+
+
+def clear_model_settings(config: AppConfig) -> None:
+    config.data_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config.data_dir / "config.json"
+    try:
+        values = json.loads(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        values = config.to_dict()
+    if not isinstance(values, dict):
+        raise ValueError("Application configuration must contain a JSON object")
+    values["active_model_id"] = None
+    values["llama_executable"] = None
+
+    mode = 0o600
+    try:
+        mode = config_path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        pass
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".config-",
+        suffix=".tmp",
+        dir=config.data_dir,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(values, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary_name, mode)
+        os.replace(temporary_name, config_path)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+    config.active_model_id = None
+    config.llama_executable = None

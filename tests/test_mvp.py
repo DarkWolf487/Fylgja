@@ -8,6 +8,8 @@ import tempfile
 import threading
 import time
 import unittest
+import struct
+import sys
 from types import SimpleNamespace
 
 from fylgja.audit import AuditService
@@ -20,6 +22,25 @@ from fylgja.gui.main_window import FylgjaWindow
 from fylgja.memory import MemoryService
 from fylgja.models import LlamaCppAdapter, ModelAdapterError, ModelRegistry
 from fylgja.vault import CreatorVault, VaultError
+
+
+def write_minimal_gguf(path: Path, *, name: str | None = None) -> None:
+    metadata = []
+    if name is not None:
+        key = b"general.name"
+        value = name.encode("utf-8")
+        metadata.append(
+            struct.pack("<Q", len(key))
+            + key
+            + struct.pack("<I", 8)
+            + struct.pack("<Q", len(value))
+            + value
+        )
+    path.write_bytes(
+        b"GGUF"
+        + struct.pack("<IQQ", 3, 0, len(metadata))
+        + b"".join(metadata)
+    )
 
 
 class BaseTest(unittest.TestCase):
@@ -383,15 +404,45 @@ class MemoryChatTests(BaseTest):
 class ModelRegistryTests(BaseTest):
     def test_register_supported_and_unsupported(self):
         model = self.root / "model.gguf"
-        model.write_bytes(b"\x00\x01GGUF")
+        write_minimal_gguf(model, name="Test Metadata Model")
         metadata = self.ctx.models.register(str(model), "Test GGUF")
         self.assertEqual(metadata["file_type"], "GGUF")
         self.assertTrue(metadata["sha256"])
+        self.assertEqual(metadata["name"], "Test Metadata Model")
+        validation = self.ctx.models.validate(metadata["model_id"])
+        self.assertEqual(validation["size_bytes"], model.stat().st_size)
+        self.assertEqual(validation["sha256"], metadata["sha256"])
 
         unsupported = self.root / "model.bin"
         unsupported.write_bytes(b"not gguf")
         with self.assertRaises(ModelAdapterError):
             self.ctx.models.register(str(unsupported))
+
+    def test_registration_requires_an_absolute_path(self):
+        model = self.root / "relative.gguf"
+        write_minimal_gguf(model)
+        with self.assertRaisesRegex(ModelAdapterError, "absolute"):
+            self.ctx.models.register("relative.gguf")
+
+    def test_validation_detects_changed_model_content(self):
+        model = self.root / "changed.gguf"
+        write_minimal_gguf(model, name="original")
+        registered = self.ctx.models.register(str(model))
+        write_minimal_gguf(model, name="modified")
+        with self.assertRaisesRegex(ModelAdapterError, "hash has changed"):
+            self.ctx.models.validate(registered["model_id"])
+
+    def test_invalid_gguf_header_and_duplicate_registration(self):
+        invalid = self.root / "invalid.gguf"
+        invalid.write_bytes(b"not a gguf header")
+        with self.assertRaises(ModelAdapterError):
+            self.ctx.models.register(str(invalid))
+
+        model = self.root / "valid.gguf"
+        write_minimal_gguf(model)
+        self.ctx.models.register(str(model))
+        with self.assertRaisesRegex(ModelAdapterError, "already registered"):
+            self.ctx.models.register(str(model))
 
     def test_missing_and_moved_model(self):
         missing = self.root / "missing.gguf"
@@ -399,11 +450,130 @@ class ModelRegistryTests(BaseTest):
             self.ctx.models.register(str(missing))
 
         model = self.root / "moved.gguf"
-        model.write_bytes(b"GGUF")
+        write_minimal_gguf(model)
         metadata = self.ctx.models.register(str(model))
         model.unlink()
         with self.assertRaises(ModelAdapterError):
             self.ctx.models.load(metadata["model_id"])
+
+    def test_registry_reset_preserves_non_model_records_and_files(self):
+        conversation_id = self.ctx.memory.create_conversation("Preserve")
+        self.ctx.memory.add_message(conversation_id, "user", "keep this")
+        memory_id = self.ctx.memory.create_memory("keep this memory")
+        self.ctx.vault.setup_passphrase("model reset vault phrase")
+        self.ctx.vault.create_document("governing.txt", "keep creator content", True)
+        auth_before = dict(self.ctx.vault._auth_row())
+        audit_before = self.ctx.audit.list(1)[0]["id"]
+        model = self.root / "retained.gguf"
+        write_minimal_gguf(model)
+        registered = self.ctx.models.register(str(model))
+        self.ctx.models._metadata_cache[registered["model_id"]] = {"stale": True}
+        self.ctx.config.active_model_id = registered["model_id"]
+        self.ctx.config.llama_executable = "/old/runtime/llama-cli"
+        self.ctx.models.adapter.executable = "/old/runtime/llama-cli"
+        self.ctx.chat.set_active_model(registered["model_id"])
+        config_path = self.ctx.config.data_dir / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["user_preference"] = "preserve this"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        removed = self.ctx.reset_model_registry()
+
+        self.assertEqual(removed, 1)
+        self.assertEqual(self.ctx.models.list(), [])
+        self.assertTrue(model.is_file())
+        self.assertIsNone(self.ctx.config.active_model_id)
+        self.assertIsNone(self.ctx.config.llama_executable)
+        self.assertIsNone(self.ctx.models.adapter.executable)
+        self.assertIsNone(self.ctx.chat.active_model_id)
+        self.assertEqual(self.ctx.models._metadata_cache, {})
+        self.assertEqual(
+            self.ctx.memory.get_conversation(conversation_id)["messages"][0]["content"],
+            "keep this",
+        )
+        self.assertEqual(
+            self.ctx.connection.execute(
+                "SELECT content FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone()["content"],
+            "keep this memory",
+        )
+        self.assertEqual(self.ctx.vault.read_document("governing.txt"), "keep creator content")
+        self.assertTrue(self.ctx.vault.is_governing("governing.txt"))
+        self.assertEqual(dict(self.ctx.vault._auth_row()), auth_before)
+        self.assertTrue(
+            self.ctx.connection.execute(
+                "SELECT 1 FROM audit_events WHERE id = ?", (audit_before,)
+            ).fetchone()
+        )
+        config = json.loads(
+            config_path.read_text(encoding="utf-8")
+        )
+        self.assertIsNone(config["active_model_id"])
+        self.assertIsNone(config["llama_executable"])
+        self.assertEqual(config["vault_lock_timeout_seconds"], 600)
+        self.assertEqual(config["user_preference"], "preserve this")
+
+    @unittest.skipUnless(os.name == "posix", "process cancellation test requires POSIX")
+    def test_registry_reset_stops_active_inference(self):
+        executable = self.root / "local-llama-cli"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import time\n"
+            "print('inference started', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o700)
+        model = self.root / "sleep.gguf"
+        write_minimal_gguf(model)
+        adapter = LlamaCppAdapter(str(executable), timeout_seconds=30)
+        registry = ModelRegistry(self.ctx.connection, self.ctx.audit, adapter)
+        registered = registry.register(str(model))
+        registry.load(registered["model_id"])
+        results = []
+        worker = threading.Thread(
+            target=lambda: results.append(
+                registry.generate(registered["model_id"], "wait")
+            )
+        )
+        worker.start()
+        deadline = time.monotonic() + 5
+        while not adapter._active_processes and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(adapter._active_processes)
+
+        self.assertEqual(registry.reset(), 1)
+        worker.join(timeout=5)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0]["ok"])
+        self.assertIn("cancelled", results[0]["error"])
+        self.assertFalse(adapter._active_processes)
+        self.assertIsNone(adapter.executable)
+
+    @unittest.skipUnless(os.name == "posix", "process timeout test requires POSIX")
+    def test_inference_timeout_cleans_up_process(self):
+        executable = self.root / "slow-llama-cli"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import time\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o700)
+        model = self.root / "timeout.gguf"
+        write_minimal_gguf(model)
+        adapter = LlamaCppAdapter(str(executable), timeout_seconds=1)
+        registry = ModelRegistry(self.ctx.connection, self.ctx.audit, adapter)
+        registered = registry.register(str(model))
+        registry.load(registered["model_id"])
+
+        result = registry.generate(registered["model_id"], "wait")
+
+        self.assertFalse(result["ok"])
+        self.assertIn("timed out", result["error"])
+        self.assertFalse(adapter._active_processes)
 
 
 class ExecutionTests(BaseTest):
