@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import unittest
 import struct
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fylgja.audit import AuditService
 from fylgja.chat import ChatService
@@ -21,6 +23,7 @@ from fylgja.execution import ExecutionError, ExecutionRunner
 from fylgja.gui.main_window import FylgjaWindow
 from fylgja.memory import MemoryService
 from fylgja.models import LlamaCppAdapter, ModelAdapterError, ModelRegistry
+from fylgja.models.storage import ModelStorageError
 from fylgja.vault import CreatorVault, VaultError
 
 
@@ -401,7 +404,258 @@ class MemoryChatTests(BaseTest):
         )
 
 
+class ModelStorageTests(BaseTest):
+    def test_default_storage_is_created_and_configurable_without_data_loss(self):
+        self.assertTrue(self.ctx.model_storage.directory.is_dir())
+        conversation_id = self.ctx.memory.create_conversation("Preserve")
+        self.ctx.memory.add_message(conversation_id, "user", "keep chat")
+        memory_id = self.ctx.memory.create_memory("keep memory")
+        self.ctx.vault.setup_passphrase("storage preservation passphrase")
+        self.ctx.vault.create_document(
+            "The Creators Wishes.txt", "Creator-authored wishes", True
+        )
+        model = self.root / "Existing model.gguf"
+        write_minimal_gguf(model)
+        registered = self.ctx.models.register(str(model))
+        config_path = self.ctx.config.data_dir / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["creator_setting"] = "preserve exactly"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        selected = self.root / "New Model Storage"
+        self.ctx.set_model_storage_dir(selected)
+        reopened = ApplicationContext(self.root / "data")
+        try:
+            self.assertTrue(
+                reopened.vault.unlock("storage preservation passphrase")
+            )
+            self.assertTrue(selected.is_dir())
+            self.assertEqual(reopened.model_storage.directory, selected.resolve())
+            self.assertEqual(
+                reopened.vault.read_document("The Creators Wishes.txt"),
+                "Creator-authored wishes",
+            )
+            self.assertTrue(reopened.vault.is_governing("The Creators Wishes.txt"))
+            self.assertEqual(
+                reopened.memory.get_conversation(conversation_id)["messages"][0][
+                    "content"
+                ],
+                "keep chat",
+            )
+            self.assertEqual(
+                reopened.connection.execute(
+                    "SELECT content FROM memories WHERE id = ?", (memory_id,)
+                ).fetchone()["content"],
+                "keep memory",
+            )
+            self.assertEqual(
+                reopened.models.get(registered["model_id"])["file_location"],
+                str(model.resolve()),
+            )
+            persisted = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["creator_setting"], "preserve exactly")
+        finally:
+            reopened.close()
+
+    def test_copy_preserves_filename_and_original_for_large_model(self):
+        source = self.root / "model with spaces.gguf"
+        write_minimal_gguf(source, name="Large File Test")
+        with source.open("ab") as stream:
+            stream.write(b"x" * (2 * 1024 * 1024))
+
+        result = self.ctx.model_storage.import_model(
+            source, "copy", self.ctx.models.register
+        )
+
+        destination = Path(result["file_location"])
+        self.assertEqual(destination.name, source.name)
+        self.assertEqual(destination.parent, self.ctx.model_storage.directory)
+        self.assertTrue(source.is_file())
+        self.assertEqual(destination.read_bytes(), source.read_bytes())
+        self.assertEqual(result["sha256"], self.ctx.models.sha256(destination))
+
+    def test_move_verifies_copy_before_removing_original(self):
+        source = self.root / "model to move.gguf"
+        write_minimal_gguf(source, name="Move Test")
+        expected = source.read_bytes()
+
+        result = self.ctx.model_storage.import_model(
+            source, "move", self.ctx.models.register
+        )
+
+        destination = Path(result["file_location"])
+        self.assertFalse(source.exists())
+        self.assertEqual(destination.name, "model to move.gguf")
+        self.assertEqual(destination.read_bytes(), expected)
+        self.assertEqual(
+            self.ctx.models.get(result["model_id"])["file_location"],
+            str(destination),
+        )
+
+    def test_cross_filesystem_move_uses_verified_copy(self):
+        source = self.root / "cross device.gguf"
+        write_minimal_gguf(source)
+        with patch(
+            "fylgja.models.storage.os.link",
+            side_effect=OSError(errno.EXDEV, "cross-device link"),
+        ):
+            result = self.ctx.model_storage.import_model(
+                source, "move", self.ctx.models.register
+            )
+        destination = Path(result["file_location"])
+        self.assertFalse(source.exists())
+        self.assertTrue(destination.is_file())
+        self.assertEqual(
+            self.ctx.models.sha256(destination),
+            result["sha256"],
+        )
+
+    def test_register_in_place_and_refuse_overwrite(self):
+        source = self.root / "Existing.gguf"
+        write_minimal_gguf(source)
+        result = self.ctx.model_storage.import_model(
+            source, "register", self.ctx.models.register
+        )
+        self.assertEqual(Path(result["file_location"]), source.resolve())
+        self.assertTrue(source.exists())
+
+        collision_source = self.root / "collision" / source.name
+        collision_source.parent.mkdir()
+        write_minimal_gguf(collision_source, name="Different")
+        existing = self.ctx.model_storage.directory / source.name
+        existing.write_bytes(b"do not overwrite")
+        with self.assertRaisesRegex(ModelStorageError, "already exists"):
+            self.ctx.model_storage.import_model(
+                collision_source, "copy", self.ctx.models.register
+            )
+        self.assertEqual(existing.read_bytes(), b"do not overwrite")
+        self.assertTrue(collision_source.exists())
+
+    def test_duplicate_content_does_not_leave_an_extra_copy(self):
+        existing = self.root / "already registered.gguf"
+        duplicate = self.root / "duplicate content.gguf"
+        write_minimal_gguf(existing)
+        duplicate.write_bytes(existing.read_bytes())
+        self.ctx.models.register(str(existing))
+
+        with self.assertRaisesRegex(ModelAdapterError, "already registered"):
+            self.ctx.model_storage.import_model(
+                duplicate, "copy", self.ctx.models.register
+            )
+
+        self.assertTrue(existing.exists())
+        self.assertTrue(duplicate.exists())
+        self.assertFalse(
+            (self.ctx.model_storage.directory / duplicate.name).exists()
+        )
+
+    def test_invalid_gguf_copy_is_cleaned_and_original_retained(self):
+        source = self.root / "invalid model.gguf"
+        source.write_bytes(b"not a GGUF model")
+        with self.assertRaises(ModelAdapterError):
+            self.ctx.model_storage.import_model(
+                source, "copy", self.ctx.models.register
+            )
+        self.assertTrue(source.exists())
+        self.assertFalse((self.ctx.model_storage.directory / source.name).exists())
+
+    def test_move_and_storage_reject_protected_locations(self):
+        source = self.ctx.config.vault_dir / "protected.gguf"
+        source.write_bytes(b"not used")
+        with self.assertRaisesRegex(ModelStorageError, "protected"):
+            self.ctx.model_storage.import_model(
+                source, "move", self.ctx.models.register
+            )
+        protected_target = self.ctx.config.vault_dir / "models"
+        with self.assertRaisesRegex(ModelStorageError, "must not overlap"):
+            self.ctx.set_model_storage_dir(protected_target)
+        self.assertFalse(protected_target.exists())
+
+    def test_runtime_settings_persist_without_dropping_user_keys(self):
+        config_path = self.ctx.config.data_dir / "config.json"
+        values = json.loads(config_path.read_text(encoding="utf-8"))
+        values["creator_setting"] = "untouched"
+        config_path.write_text(json.dumps(values), encoding="utf-8")
+
+        self.ctx.set_model_runtime_settings(
+            context_size=4096,
+            threads=3,
+            gpu_layers=0,
+            generation_limit=48,
+            timeout_seconds=75,
+        )
+        reopened = ApplicationContext(self.root / "data")
+        try:
+            self.assertEqual(reopened.config.model_context_size, 4096)
+            self.assertEqual(reopened.config.model_threads, 3)
+            self.assertEqual(reopened.config.model_generation_limit, 48)
+            self.assertEqual(reopened.config.model_timeout_seconds, 75)
+            self.assertEqual(
+                json.loads(config_path.read_text(encoding="utf-8"))[
+                    "creator_setting"
+                ],
+                "untouched",
+            )
+        finally:
+            reopened.close()
+
+    def test_delete_requires_unchanged_unprotected_registered_file(self):
+        source = self.root / "Delete.gguf"
+        write_minimal_gguf(source)
+        result = self.ctx.models.register(str(source))
+        source.write_bytes(source.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ModelStorageError, "changed"):
+            self.ctx.model_storage.delete_registered_file(
+                result["model_id"], self.ctx.models
+            )
+        self.assertTrue(source.exists())
+        self.assertIsNotNone(self.ctx.models.get(result["model_id"]))
+
+    def test_confirmed_physical_delete_removes_file_and_registration(self):
+        source = self.root / "delete me.gguf"
+        write_minimal_gguf(source)
+        registered = self.ctx.models.register(str(source))
+
+        deleted_path = self.ctx.model_storage.delete_registered_file(
+            registered["model_id"], self.ctx.models
+        )
+
+        self.assertEqual(deleted_path, str(source.resolve()))
+        self.assertFalse(source.exists())
+        self.assertIsNone(self.ctx.models.get(registered["model_id"]))
+        event = self.ctx.connection.execute(
+            "SELECT result FROM audit_events WHERE action = 'delete_file' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(event["result"], "ok")
+
+
 class ModelRegistryTests(BaseTest):
+    def _create_fake_llama(self, name="fake-llama"):
+        executable = self.root / name
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import json\n"
+            "import sys\n"
+            "import time\n"
+            "if '--help' in sys.argv:\n"
+            " print(' -m, --model\\n -p, --prompt\\n -n, --n-predict\\n"
+            " -c, --ctx-size\\n -t, --threads\\n -ngl, --n-gpu-layers\\n"
+            " --simple-io\\n --no-display-prompt')\n"
+            " raise SystemExit(0)\n"
+            "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+            "if prompt == 'wait':\n"
+            " print('inference started', flush=True)\n"
+            " time.sleep(30)\n"
+            "elif prompt == 'inspect':\n"
+            " print(json.dumps(sys.argv[1:]))\n"
+            "elif prompt != 'empty':\n"
+            " print('short response', flush=True)\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o700)
+        return executable
+
     def test_register_supported_and_unsupported(self):
         model = self.root / "model.gguf"
         write_minimal_gguf(model, name="Test Metadata Model")
@@ -515,15 +769,7 @@ class ModelRegistryTests(BaseTest):
 
     @unittest.skipUnless(os.name == "posix", "process cancellation test requires POSIX")
     def test_registry_reset_stops_active_inference(self):
-        executable = self.root / "local-llama-cli"
-        executable.write_text(
-            f"#!{sys.executable}\n"
-            "import time\n"
-            "print('inference started', flush=True)\n"
-            "time.sleep(30)\n",
-            encoding="utf-8",
-        )
-        executable.chmod(0o700)
+        executable = self._create_fake_llama("local-llama-cli")
         model = self.root / "sleep.gguf"
         write_minimal_gguf(model)
         adapter = LlamaCppAdapter(str(executable), timeout_seconds=30)
@@ -554,14 +800,7 @@ class ModelRegistryTests(BaseTest):
 
     @unittest.skipUnless(os.name == "posix", "process timeout test requires POSIX")
     def test_inference_timeout_cleans_up_process(self):
-        executable = self.root / "slow-llama-cli"
-        executable.write_text(
-            f"#!{sys.executable}\n"
-            "import time\n"
-            "time.sleep(30)\n",
-            encoding="utf-8",
-        )
-        executable.chmod(0o700)
+        executable = self._create_fake_llama("slow-llama-cli")
         model = self.root / "timeout.gguf"
         write_minimal_gguf(model)
         adapter = LlamaCppAdapter(str(executable), timeout_seconds=1)
@@ -574,6 +813,146 @@ class ModelRegistryTests(BaseTest):
         self.assertFalse(result["ok"])
         self.assertIn("timed out", result["error"])
         self.assertFalse(adapter._active_processes)
+
+    def test_load_runs_short_inference_and_records_metrics(self):
+        executable = self._create_fake_llama()
+        model = self.root / "probe.gguf"
+        write_minimal_gguf(model)
+        adapter = LlamaCppAdapter(str(executable), timeout_seconds=5)
+        registry = ModelRegistry(self.ctx.connection, self.ctx.audit, adapter)
+        registered = registry.register(str(model))
+
+        loaded = registry.load(registered["model_id"])
+
+        self.assertEqual(loaded["model_id"], registered["model_id"])
+        self.assertEqual(registry.active_model_id, registered["model_id"])
+        self.assertGreater(
+            adapter.last_generation_metrics["output_characters"], 0
+        )
+        event = self.ctx.connection.execute(
+            "SELECT metadata FROM audit_events WHERE action = 'load' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertIsNotNone(event)
+
+    def test_load_fails_when_runtime_generates_no_output(self):
+        executable = self._create_fake_llama()
+        script = executable.read_text(encoding="utf-8").replace(
+            "prompt != 'empty'",
+            "prompt not in ('empty', 'Reply with a short greeting.')",
+        )
+        executable.write_text(script, encoding="utf-8")
+        model = self.root / "empty-output.gguf"
+        write_minimal_gguf(model)
+        adapter = LlamaCppAdapter(str(executable), timeout_seconds=5)
+        registry = ModelRegistry(self.ctx.connection, self.ctx.audit, adapter)
+        registered = registry.register(str(model))
+
+        with self.assertRaisesRegex(ModelAdapterError, "produced no output"):
+            registry.load(registered["model_id"])
+        self.assertIsNone(registry.active_model_id)
+
+    def test_runtime_arguments_follow_configuration(self):
+        executable = self._create_fake_llama()
+        model = self.root / "runtime-options.gguf"
+        write_minimal_gguf(model)
+        adapter = LlamaCppAdapter(
+            str(executable),
+            timeout_seconds=5,
+            context_size=1536,
+            threads=2,
+            generation_limit=12,
+        )
+        registry = ModelRegistry(self.ctx.connection, self.ctx.audit, adapter)
+        registered = registry.register(str(model))
+        adapter.load(registered)
+
+        result = json.loads(adapter.generate("inspect", registered))
+
+        self.assertIn("-c", result)
+        self.assertIn("1536", result)
+        self.assertIn("-t", result)
+        self.assertIn("2", result)
+        self.assertIn("-n", result)
+        self.assertIn("12", result)
+
+    def test_context_overflow_is_actionable(self):
+        executable = self.root / "context-cli"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if '--help' in sys.argv:\n"
+            " print(' -m, --model\\n -p, --prompt\\n -n, --n-predict')\n"
+            " raise SystemExit(0)\n"
+            "print('context size exceeded', file=sys.stderr)\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o700)
+        model = self.root / "context.gguf"
+        write_minimal_gguf(model)
+        adapter = LlamaCppAdapter(str(executable), timeout_seconds=5)
+        registry = ModelRegistry(self.ctx.connection, self.ctx.audit, adapter)
+        registered = registry.register(str(model))
+
+        with self.assertRaisesRegex(ModelAdapterError, "context overflow"):
+            registry.load(registered["model_id"])
+
+
+class ModelGuiTests(BaseTest):
+    def test_empty_model_mode_keeps_non_inference_sections_available(self):
+        window = FylgjaWindow(self.ctx)
+        try:
+            window.root.withdraw()
+            window.root.update()
+            self.assertEqual(self.ctx.models.list(), [])
+            self.assertIn("No models installed.", window.model_status_var.get())
+            self.assertEqual(str(window.send_chat_button["state"]), "disabled")
+            self.assertEqual(str(window.load_model_button["state"]), "disabled")
+            self.assertEqual(str(window.validate_model_button["state"]), "disabled")
+            self.assertTrue(window.context.vault.root.is_dir())
+            self.assertTrue(window.model_storage_entry.get())
+            self.assertGreater(window.notebook.index("end"), 4)
+        finally:
+            window.close()
+
+    def test_model_operations_run_off_the_gui_thread(self):
+        window = FylgjaWindow(self.ctx)
+        started = threading.Event()
+        release = threading.Event()
+        completed = threading.Event()
+        ui_thread_id = threading.get_ident()
+        delivered = []
+
+        def operation():
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("test release was not signaled")
+            return "finished"
+
+        def report(result):
+            delivered.append((threading.get_ident(), result))
+            completed.set()
+            return "complete", False
+
+        try:
+            window.root.withdraw()
+            with patch("fylgja.gui.main_window.messagebox.showinfo"):
+                window._start_model_operation("Test operation", operation, report)
+                self.assertTrue(started.wait(2))
+                began = time.monotonic()
+                window.root.update()
+                self.assertLess(time.monotonic() - began, 1)
+                release.set()
+                deadline = time.monotonic() + 3
+                while not completed.is_set() and time.monotonic() < deadline:
+                    window.root.update()
+                    time.sleep(0.01)
+                self.assertTrue(completed.is_set())
+                self.assertEqual(delivered, [(ui_thread_id, "finished")])
+        finally:
+            release.set()
+            window.close()
 
 
 class ExecutionTests(BaseTest):

@@ -1,50 +1,78 @@
 # Local Model Management
 
-## Current architecture
+## Architecture
 
-- `fylgja/models/__init__.py` contains `ModelRegistry`, `LlamaCppAdapter`, model
-  metadata parsing, validation, process cancellation, and registry reset.
-- `fylgja/gui/main_window.py` exposes local file selection, optional TkDND file
-  dropping, load/unload, and an explicitly confirmed registry reset.
-- `fylgja/config/__init__.py` persists model selection and the optional local
-  `llama-cli` path alongside other application settings.
-- `fylgja/database.py` creates the existing `model_registry` table. Reset does not
-  run a migration or alter the database schema.
+- `fylgja/models/__init__.py` contains the model registry, GGUF metadata parsing,
+  llama.cpp CLI detection, inference checks, process cancellation, and registry reset.
+- `fylgja/models/storage.py` manages the model directory and explicit copy, move,
+  register-in-place, and confirmed file deletion operations.
+- `fylgja/gui/main_window.py` exposes model storage/import controls and runs potentially
+  long file and inference operations in background workers.
+- `fylgja/config/__init__.py` stores the model directory and inference options while
+  preserving unknown user configuration keys.
+- The existing `model_registry` table is unchanged; this feature applies no database
+  migration.
 
 The registry stores the canonical absolute path, file size, SHA-256 content ID,
-display name, compatibility state, and timestamps. GGUF import verifies the magic,
-version, metadata header, and selected model metadata fields. The original model is
-referenced in place and never copied or removed by import/reset.
+display name, compatibility state, and timestamps. GGUF registration verifies the
+magic, version, metadata header, and selected model metadata fields. Duplicate content
+is rejected.
 
-This repair does not introduce or apply a database migration, so the existing schema
-and persistent database require no backup or conversion step.
+## Storage and import
 
-## Reset behavior
+The default storage directory is `~/fylgja/models/`, created automatically during
+startup. The user can set a different absolute path in **Model Management**. Changing
+the storage path does not move registered model files or change other settings.
+Storage is prevented from overlapping the Creator Vault, development workspace, or
+production source tree.
 
-`ApplicationContext.reset_model_registry()` and the Models tab's **Reset registry**
-action:
+Every import asks the user to select one of:
 
-1. Stop active local inference processes and wait for the worker operation to finish.
-2. Clear the model registry table transactionally, recording an audit event.
-3. Clear cached registry metadata and adapter runtime configuration.
-4. Clear only `active_model_id` and `llama_executable` in application configuration.
-5. Clear chat's active model selection and refresh the GUI list.
+- **Copy into storage**: copy the file with its exact filename and retain the original.
+- **Move into storage**: transfer, verify the destination size and SHA-256, register
+  the destination, and only then remove the source.
+- **Register in place**: register the canonical source path without copying or moving.
 
-Conversation, memory, Vault authentication/revisions, audit history, and other
-configuration values are not deleted or rewritten by the registry SQL operation.
-Physical GGUF files are deliberately left in place.
+Copying is chunked for large files and preserves filesystem metadata. Move uses an
+exclusive same-filesystem hard-link transfer where possible and a verified copy for
+cross-filesystem moves. Existing destination paths are never overwritten. A failed
+registration removes only the newly created target, retaining the source.
 
-## Runtime requirements and limitations
+Removing a registry entry does not delete the physical file. Physical deletion is a
+separate confirmed action, refuses protected application paths, and verifies that the
+file still matches its registered size and hash.
 
-Inference uses a local executable compatible with `llama-cli`, either configured
-by its absolute path or found on `PATH`. No network service is used. Import and
-validation do not guarantee that a given model can be inferred by every llama.cpp
-build; the model must still load successfully in the supplied runtime.
+## Runtime and validation
 
-Drag-and-drop is enabled when the host Tcl/Tk installation provides the optional
-`tkdnd` package. When unavailable, the GUI reports that fact and the file-browser
-import remains available. No Python package or external service is required.
+The initial backend is local `llama.cpp` through `llama-cli`; `llama-server` is not
+used by this one-shot adapter. Configure `llama_executable` in `config.json` or put
+`llama-cli` on `PATH`. Fylgja detects supported command-line flags from the local
+executable's `--help` output before invoking it.
 
-The current environment contained no registered models and no configured runtime,
-so no real-model inference result can be claimed. The registry reset was verified
-against temporary test data rather than altering the user's application database.
+The UI supports configurable context size, CPU thread count, GPU layer count,
+generation limit, and timeout. Zero GPU layers selects CPU-only mode. Nonzero GPU
+offloading requires a detected NVIDIA/AMD device and a compatible CLI option; actual
+acceleration still depends on the local llama.cpp build.
+
+Before activation, Fylgja checks the registered file's existence, readability, GGUF
+metadata, size, hash, and backend compatibility, then runs a short inference test.
+Empty output fails activation. Import, validation, load, and unload run on background
+workers to keep the GUI responsive. stdout/stderr are captured, timeouts terminate
+the child process, and context-related failures are reported. Successful inference
+records duration and output-size metrics locally; prompt and response content are not
+added to audit records.
+
+## Empty registry and reset
+
+With no registrations the UI displays **No models installed.** Chat sending is
+disabled until a model passes its inference test. The Creator Vault, memory, settings,
+and import controls remain available.
+
+The explicitly confirmed **Reset registry** operation stops inference, removes model
+rows, and clears active-model/runtime-executable settings. It does not delete physical
+GGUF files, the model-storage directory, chat history, memory, Vault contents, or
+other configuration values.
+
+No model weights or llama.cpp runtime were available in the development environment.
+The real-model load and inference path has not been tested; automated tests use
+temporary GGUF fixtures and mocked local CLI executables.

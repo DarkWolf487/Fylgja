@@ -1,6 +1,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import sqlite3
@@ -164,10 +165,24 @@ class ModelAdapter:
 
 
 class LlamaCppAdapter(ModelAdapter):
-    def __init__(self, executable: str | None = None, timeout_seconds: int = 120):
+    def __init__(
+        self,
+        executable: str | None = None,
+        timeout_seconds: int = 120,
+        context_size: int = 2048,
+        threads: int = 1,
+        gpu_layers: int = 0,
+        generation_limit: int = 256,
+    ):
         self.executable = executable
         self.timeout_seconds = max(1, int(timeout_seconds))
+        self.context_size = max(1, int(context_size))
+        self.threads = max(1, int(threads))
+        self.gpu_layers = max(0, int(gpu_layers))
+        self.generation_limit = max(1, int(generation_limit))
         self.loaded_metadata: dict | None = None
+        self.last_generation_metrics: dict = {}
+        self._capabilities: dict | None = None
         self._process_lock = threading.RLock()
         self._active_processes: set[subprocess.Popen] = set()
         self._cancellation_generation = 0
@@ -193,6 +208,167 @@ class LlamaCppAdapter(ModelAdapter):
 
     def clear_runtime_settings(self) -> None:
         self.executable = None
+        self._capabilities = None
+
+    def configure_executable(self, executable: str | None) -> None:
+        self.executable = executable
+        self._capabilities = None
+
+    def configure(
+        self,
+        *,
+        context_size: int,
+        threads: int,
+        gpu_layers: int,
+        generation_limit: int,
+        timeout_seconds: int,
+    ) -> None:
+        values = (context_size, threads, gpu_layers, generation_limit, timeout_seconds)
+        if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
+            raise ValueError("Runtime settings must be integers")
+        if context_size < 128 or threads < 1 or gpu_layers < 0:
+            raise ValueError("Context, thread, or GPU layer setting is out of range")
+        if generation_limit < 1 or timeout_seconds < 1:
+            raise ValueError("Generation limit and timeout must be positive")
+        self.context_size = context_size
+        self.threads = threads
+        self.gpu_layers = gpu_layers
+        self.generation_limit = generation_limit
+        self.timeout_seconds = timeout_seconds
+        self._capabilities = None
+
+    @staticmethod
+    def detect_gpu() -> dict:
+        nvidia_smi = shutil.which("nvidia-smi")
+        if nvidia_smi:
+            try:
+                result = subprocess.run(
+                    [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                names = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+                if result.returncode == 0 and names:
+                    return {"available": True, "backend": "NVIDIA", "devices": names}
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if Path("/dev/kfd").exists():
+            return {"available": True, "backend": "AMD ROCm", "devices": []}
+        return {"available": False, "backend": "CPU", "devices": []}
+
+    def detect_capabilities(self) -> dict:
+        if self._capabilities is not None:
+            return dict(self._capabilities)
+        executable = self._resolved_executable()
+        if not executable:
+            return {
+                "available": False,
+                "executable": None,
+                "reason": "No llama.cpp-compatible executable is configured",
+                "arguments": {},
+                "gpu": self.detect_gpu(),
+            }
+        if "llama-server" in Path(executable).name.lower():
+            return {
+                "available": False,
+                "executable": executable,
+                "reason": "llama-server is not supported; configure llama-cli",
+                "arguments": {},
+                "gpu": self.detect_gpu(),
+            }
+        if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+            return {
+                "available": False,
+                "executable": executable,
+                "reason": f"llama-cli is not an executable file: {executable}",
+                "arguments": {},
+                "gpu": self.detect_gpu(),
+            }
+        try:
+            result = subprocess.run(
+                [executable, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "available": False,
+                "executable": executable,
+                "reason": "Timed out while detecting llama.cpp CLI arguments",
+                "arguments": {},
+                "gpu": self.detect_gpu(),
+            }
+        except OSError as exc:
+            return {
+                "available": False,
+                "executable": executable,
+                "reason": f"llama.cpp help could not be started: {exc}",
+                "arguments": {},
+                "gpu": self.detect_gpu(),
+            }
+
+        help_text = f"{result.stdout}\n{result.stderr}"
+        arguments = {
+            "model": "-m" if re.search(r"(?<!\w)-m(?:,|\s)", help_text) else None,
+            "prompt": "-p" if re.search(r"(?<!\w)-p(?:,|\s)", help_text) else None,
+            "tokens": (
+                "-n"
+                if re.search(r"(?<!\w)-n(?:,|\s)", help_text)
+                else "--n-predict"
+                if "--n-predict" in help_text
+                else None
+            ),
+            "context": (
+                "-c"
+                if re.search(r"(?<!\w)-c(?:,|\s)", help_text)
+                else "--ctx-size"
+                if "--ctx-size" in help_text
+                else None
+            ),
+            "threads": (
+                "-t"
+                if re.search(r"(?<!\w)-t(?:,|\s)", help_text)
+                else "--threads"
+                if "--threads" in help_text
+                else None
+            ),
+            "gpu_layers": (
+                "-ngl"
+                if re.search(r"(?<!\w)-ngl(?:,|\s)", help_text)
+                else "--n-gpu-layers"
+                if "--n-gpu-layers" in help_text
+                else None
+            ),
+            "simple_io": "--simple-io" in help_text,
+            "no_display_prompt": "--no-display-prompt" in help_text,
+        }
+        missing = [
+            label
+            for label in ("model", "prompt", "tokens")
+            if arguments[label] is None
+        ]
+        available = not missing
+        reason = (
+            "llama-cli is missing required model, prompt, or token-generation arguments"
+            if missing
+            else "Compatible"
+        )
+        self._capabilities = {
+            "available": available,
+            "executable": executable,
+            "reason": reason,
+            "return_code": result.returncode,
+            "arguments": arguments,
+            "gpu": self.detect_gpu(),
+        }
+        return dict(self._capabilities)
+
+    def runtime_status(self) -> dict:
+        return self.detect_capabilities()
 
     @staticmethod
     def _terminate_process(process: subprocess.Popen) -> None:
@@ -232,13 +408,20 @@ class LlamaCppAdapter(ModelAdapter):
         prompt: str,
         metadata: dict,
         cancellation: threading.Event,
+        generation_limit: int | None = None,
     ) -> str:
-        executable = self._resolved_executable()
-        if not executable:
-            raise ModelAdapterError("No llama.cpp-compatible executable is configured")
-        if "llama-server" in Path(executable).name.lower():
+        capabilities = self.detect_capabilities()
+        if not capabilities["available"]:
+            raise ModelAdapterError(capabilities["reason"])
+        executable = capabilities["executable"]
+        arguments = capabilities["arguments"]
+        if self.gpu_layers and not arguments["gpu_layers"]:
             raise ModelAdapterError(
-                "llama-server is a server binary; this adapter requires llama-cli"
+                "This llama.cpp executable does not support GPU layer offloading"
+            )
+        if self.gpu_layers and not capabilities["gpu"]["available"]:
+            raise ModelAdapterError(
+                "GPU layers are configured, but no supported GPU was detected"
             )
         model_path = Path(metadata["file_location"])
         if not model_path.is_file():
@@ -246,20 +429,33 @@ class LlamaCppAdapter(ModelAdapter):
         if cancellation.is_set():
             raise ModelAdapterError("llama.cpp inference was cancelled")
 
+        token_limit = generation_limit or self.generation_limit
+        command = [
+            executable,
+            arguments["model"],
+            str(model_path),
+            arguments["prompt"],
+            prompt,
+            arguments["tokens"],
+            str(token_limit),
+        ]
+        if arguments["context"]:
+            command.extend((arguments["context"], str(self.context_size)))
+        if arguments["threads"]:
+            command.extend((arguments["threads"], str(self.threads)))
+        if arguments["gpu_layers"]:
+            command.extend((arguments["gpu_layers"], str(self.gpu_layers)))
+        if arguments["simple_io"]:
+            command.append("--simple-io")
+        if arguments["no_display_prompt"]:
+            command.append("--no-display-prompt")
+
+        started = time.monotonic()
         with self._process_lock:
             cancellation_generation = self._cancellation_generation
         try:
             process = subprocess.Popen(
-                [
-                    executable,
-                    "-m",
-                    str(model_path),
-                    "-p",
-                    prompt,
-                    "-n",
-                    "256",
-                    "--simple-io",
-                ],
+                command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -307,22 +503,31 @@ class LlamaCppAdapter(ModelAdapter):
             if cancelled:
                 raise ModelAdapterError("llama.cpp inference was cancelled")
             if process.returncode != 0:
+                details = stderr.strip()
+                if "context" in details.casefold() or "n_ctx" in details.casefold():
+                    raise ModelAdapterError(
+                        f"llama.cpp context overflow or context configuration error: "
+                        f"{details}"
+                    )
                 raise ModelAdapterError(
-                    f"llama.cpp exited with {process.returncode}: {stderr.strip()}"
+                    f"llama.cpp exited with {process.returncode}: {details}"
                 )
-            return stdout.strip()
+            output = stdout.strip()
+            self.last_generation_metrics = {
+                "duration_seconds": round(time.monotonic() - started, 3),
+                "token_limit": token_limit,
+                "output_characters": len(output),
+                "exit_code": process.returncode,
+            }
+            return output
         finally:
             with self._process_lock:
                 self._active_processes.discard(process)
 
     def health_check(self, metadata: dict) -> tuple[bool, str]:
-        executable = self._resolved_executable()
-        if not executable:
-            return False, "No llama.cpp-compatible executable is configured"
-        if "llama-server" in Path(executable).name.lower():
-            return False, "llama-server detected; this adapter requires llama-cli"
-        if not Path(executable).is_file() or not os.access(executable, os.X_OK):
-            return False, f"llama-cli is not an executable file: {executable}"
+        capabilities = self.detect_capabilities()
+        if not capabilities["available"]:
+            return False, capabilities["reason"]
         model_path = Path(metadata["file_location"])
         if not model_path.is_file():
             return False, "Registered model file is missing"
@@ -330,6 +535,14 @@ class LlamaCppAdapter(ModelAdapter):
             read_gguf_metadata(model_path)
         except ModelAdapterError as exc:
             return False, str(exc)
+        if self.gpu_layers and not capabilities["gpu"]["available"]:
+            return False, "GPU offloading is configured, but no supported GPU was detected"
+        if self.gpu_layers and not capabilities["arguments"]["gpu_layers"]:
+            return False, "llama.cpp does not support GPU layer offloading"
+        if self.context_size != 2048 and not capabilities["arguments"]["context"]:
+            return False, "llama.cpp does not support the configured context-size option"
+        if self.threads != 1 and not capabilities["arguments"]["threads"]:
+            return False, "llama.cpp does not support the configured thread-count option"
         return True, "Compatible"
 
     def metadata(self) -> dict:
@@ -352,6 +565,10 @@ class ModelRegistry:
         self._active_generations = 0
         self._generation_cancellations: set[threading.Event] = set()
         self._resetting = False
+
+    @property
+    def active_model_id(self) -> str | None:
+        return self._loaded_model_id
 
     @staticmethod
     def sha256(path: Path) -> str:
@@ -503,6 +720,7 @@ class ModelRegistry:
             return self._load(model_id)
 
     def _load(self, model_id: str) -> dict:
+        previous_model_id = self._loaded_model_id
         row = self.get(model_id)
         if row is None:
             raise ModelAdapterError("Model is not registered")
@@ -514,11 +732,76 @@ class ModelRegistry:
         ok, reason = self.adapter.health_check(metadata)
         if not ok:
             raise ModelAdapterError(reason)
-        if self._loaded_model_id and self._loaded_model_id != model_id:
+        if previous_model_id and previous_model_id != model_id:
             self.unload()
-        self.adapter.load(metadata)
+        test_prompt = "Reply with a short greeting."
+        try:
+            self.adapter.load(metadata)
+            generate_cancellable = getattr(
+                self.adapter, "generate_cancellable", None
+            )
+            if generate_cancellable is None:
+                test_output = self.adapter.generate(
+                    test_prompt, metadata
+                )
+            else:
+                test_output = generate_cancellable(
+                    test_prompt,
+                    metadata,
+                    threading.Event(),
+                    generation_limit=8,
+                )
+            if (
+                not isinstance(test_output, str)
+                or not test_output.strip()
+                or test_output.strip() == test_prompt
+            ):
+                raise ModelAdapterError(
+                    "Model loaded but produced no output during its inference test"
+                )
+        except Exception as exc:
+            cleanup_error = None
+            try:
+                self.adapter.unload()
+            except Exception as cleanup_exc:
+                cleanup_error = cleanup_exc
+            self.audit.record(
+                "model",
+                "creator",
+                "load",
+                model_id,
+                "failed",
+                {
+                    "error": str(exc),
+                    "cleanup_error": str(cleanup_error) if cleanup_error else None,
+                },
+            )
+            restore_error = None
+            if previous_model_id and previous_model_id != model_id:
+                try:
+                    self._load(previous_model_id)
+                except Exception as restore_exc:
+                    restore_error = restore_exc
+            if cleanup_error or restore_error:
+                raise ModelAdapterError(
+                    f"Model inference test failed: {exc}; "
+                    f"cleanup error: {cleanup_error or 'none'}; "
+                    f"previous-model restore error: {restore_error or 'none'}"
+                ) from exc
+            if isinstance(exc, ModelAdapterError):
+                raise
+            raise ModelAdapterError(f"Model inference test failed: {exc}") from exc
         self._loaded_model_id = model_id
         self._metadata_cache[model_id] = dict(metadata)
+        metrics = dict(getattr(self.adapter, "last_generation_metrics", {}))
+        self.audit.record(
+            "model",
+            "creator",
+            "inference_test",
+            model_id,
+            "ok",
+            {"metrics": metrics},
+        )
         now = datetime.now(timezone.utc).isoformat()
         with self.connection:
             self.connection.execute(
@@ -528,6 +811,36 @@ class ModelRegistry:
             )
             self.audit.record("model", "creator", "load", model_id, "ok")
         return dict(metadata)
+
+    def validate_inference(self, model_id: str) -> dict:
+        previous_model_id = self._loaded_model_id
+        if previous_model_id and previous_model_id != model_id:
+            self.unload()
+        try:
+            metadata = self.load(model_id)
+            result = {
+                "ok": True,
+                "model_id": model_id,
+                "display_name": metadata["display_name"],
+                "metrics": dict(
+                    getattr(self.adapter, "last_generation_metrics", {})
+                ),
+            }
+            self.audit.record(
+                "model",
+                "creator",
+                "inference_test",
+                model_id,
+                "ok",
+                {"metrics": result["metrics"]},
+            )
+            return result
+        finally:
+            if previous_model_id and previous_model_id != model_id:
+                self.unload()
+                self.load(previous_model_id)
+            elif previous_model_id is None:
+                self.unload()
 
     def unload(self) -> None:
         with self._generation_condition:

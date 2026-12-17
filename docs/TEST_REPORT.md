@@ -1,8 +1,8 @@
-# Test Report
+# Test and Build Report
 
-Date: 2026-12-15
+Date: 2026-12-17
 
-## Automated tests
+## Automated suite
 
 Command:
 
@@ -10,44 +10,43 @@ Command:
 python3 -m unittest discover -s tests -v
 ```
 
-Result after model registry repair: 37 tests executed, 37 passed, 0 failed.
+Final result: **54 tests executed, 54 passed, 0 failed, 0 skipped**.
 
-Coverage includes startup, migrations, restart persistence, chat no-model behavior,
-memory update/search, Vault CRUD/import/authorization/symlinks/integrity/revisions/
-lock expiry, model registry success/failure, execution capture/timeouts/path rules,
-audit persistence, development approval/rejection/checkpoint/rollback, workspace
-separation, socket-disabled core operation, thread-local SQLite connections,
-concurrent chat/message/audit writes, transaction rollback, worker-thread Vault
-metadata, GUI worker error delivery, GGUF header/metadata/path/hash validation,
-duplicate registration prevention, transactional registry reset, and inference
-timeout/cancellation.
+The original 37 baseline tests remain and pass. Added coverage includes model storage
+creation/configuration, copy/move/register flows, filename preservation, large-file copying, duplicate target/content handling, cross-filesystem move fallback,
+explicit physical deletion, invalid GGUF cleanup, Vault/workspace path protection,
+persistence of model settings and unrecognized user settings, inference load probing,
+empty-output rejection, configurable llama.cpp arguments, context overflow reporting,
+and responsive empty-registry GUI behavior.
 
-The pre-recovery checkout failed before running test methods because
-`fylgja.vault` was absent; the package was restored before the threading repair.
+The suite also retains existing Creator Vault authorization/integrity/preservation,
+chat and memory persistence, registry reset, thread safety, execution, development,
+and offline checks.
 
-## Launch smoke tests
+## Linux package
 
-- `python3 -m fylgja.app` remained running through a 6-second timeout: PASS (exit
-  124 is the expected timeout of the active GUI event loop).
-- The rebuilt packaged executable remained running through a 6-second timeout:
-  PASS (exit 124 is expected for the active GUI event loop).
-- The rebuilt archive checksum verified; the PyInstaller cross-reference included
-  `fylgja.vault` and `fylgja.models`.
-- A real Tk GUI chat worker persisted user and assistant messages and rendered the
-  response through the main event loop: PASS. A deterministic local test adapter was
-  used; actual llama.cpp inference was not required for the threading check.
-- Tk model registry reset smoke: PASS. The model list refreshed, model settings
-  cleared, and a GGUF file remained on disk.
-- Rebuilt Linux package smoke: PASS. The executable remained active through a
-  6-second timeout using isolated application data.
+`bash scripts/build_desktop.sh` completed successfully:
 
-## Blocked/not tested
+- Artifact: `dist/artifacts/Fylgja-v0.1.1-linux-x86_64.tar.gz`
+- SHA-256: `c3db0d97eca5570a2ef2e7b90476f47d8891245577e8dd14ca96c9358428d8bf`
+- Size: 13,537,879 bytes
+- Included GGUF weights: none
 
-- Actual local GGUF loading/generation: BLOCKED, because no GGUF model or llama.cpp
-  executable is installed.
-- Drag-and-drop could not be exercised because the host does not provide the
-  optional `tkdnd` Tcl/Tk package; file-browser importing is available.
-- The existing user database already had zero model registrations and no configured
-  model/runtime, so it was not mutated; reset behavior was tested on isolated data.
-- Android APK build/device test: BLOCKED, because Android SDK/NDK, Gradle, ADB,
-  Android UI build tooling, and a device/emulator are unavailable.
+The extracted packaged executable remained responsive in a fresh isolated user-data
+environment. Smoke assertions passed for database initialization/integrity, empty
+model registry, empty Creator Vault, and automatic creation of `~/fylgja/models/`.
+No existing user data was used or modified.
+
+## Inference and remaining limitations
+
+- Real model load/generation: **NOT TESTED**; no GGUF weights or llama.cpp executable
+  were available.
+- Local inference failure/timeout/empty output: tested with temporary fake CLI
+  executables; these do not constitute real-model verification.
+- Drag-and-drop: **NOT TESTED** because the environment lacks the optional Tcl/Tk
+  `tkdnd` package. File-browser import is implemented.
+- Android build/device testing: **NOT AVAILABLE**; no Android toolchain/device.
+- Package format: portable one-folder archive; no `.deb`/system installer was built.
+
+Build-only PyInstaller installation required package downloads. This is not a
+runtime dependency; no cloud inference or model download is performed by Fylgja.

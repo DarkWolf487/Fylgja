@@ -11,7 +11,7 @@ Primary modules:
 - `fylgja/audit`: structured local event persistence
 - `fylgja/vault`: authorized Vault operations
 - `fylgja/memory`: conversations, messages, memories, and search
-- `fylgja/models`: GGUF registry and llama.cpp-compatible adapter
+- `fylgja/models`: GGUF registry, local storage manager, and llama.cpp adapter
 - `fylgja/chat`: conversation orchestration
 - `fylgja/execution`: constrained process runner
 - `fylgja/development`: staged jobs, patches, checkpoints, integration
@@ -24,3 +24,8 @@ database.
 
 The desktop MVP uses Tkinter. Android needs a separate UI/native adapter and is not
 implemented in this release.
+
+The managed GGUF directory defaults to `~/fylgja/models/`. A distinct `ModelStorage`
+service handles explicit copy/move/register operations; `ModelRegistry` retains its
+database role and references canonical file paths. The optional llama.cpp adapter
+detects local CLI capabilities and validates generated output before activation.

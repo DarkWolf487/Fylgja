@@ -11,6 +11,9 @@ build/
 *.db-wal
 *.db-shm
 local_models/
+/models/
+*.gguf
+*.GGUF
 /vault/
 data/
 *.log

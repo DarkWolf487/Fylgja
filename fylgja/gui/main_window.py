@@ -14,6 +14,10 @@ class FylgjaWindow:
         self._chat_results = queue.Queue()
         self._chat_workers: set[threading.Thread] = set()
         self._chat_workers_lock = threading.Lock()
+        self._model_results = queue.Queue()
+        self._model_workers: set[threading.Thread] = set()
+        self._model_workers_lock = threading.Lock()
+        self._model_operation_active = False
         self._closing = False
         self.root = tk.Tk()
         self.root.title("Fylgja")
@@ -39,6 +43,7 @@ class FylgjaWindow:
         self._build_status()
         self.refresh_status()
         self.root.after(25, self._drain_chat_results)
+        self.root.after(50, self._drain_model_results)
 
     def run(self):
         self.root.mainloop()
@@ -49,6 +54,10 @@ class FylgjaWindow:
             active_workers = [
                 worker for worker in self._chat_workers if worker.is_alive()
             ]
+        with self._model_workers_lock:
+            active_workers.extend(
+                worker for worker in self._model_workers if worker.is_alive()
+            )
         if active_workers:
             self.root.after(50, self.close)
             return
@@ -65,6 +74,17 @@ class FylgjaWindow:
             f"Development Engine: {status['development']} | "
             f"Status: {status['status']}"
         )
+        if hasattr(self, "send_chat_button"):
+            active_model = self.context.models.active_model_id
+            self.send_chat_button.configure(
+                state="normal" if active_model is not None else "disabled"
+            )
+            if active_model is None:
+                self.chat_model_notice.configure(
+                    text="No local model is loaded. Install and load a model to chat."
+                )
+            else:
+                self.chat_model_notice.configure(text="")
 
     def _build_chat(self):
         tab = ttk.Frame(self.notebook)
@@ -86,9 +106,12 @@ class FylgjaWindow:
         self.chat_input = ttk.Entry(entry)
         self.chat_input.pack(side="left", fill="x", expand=True)
         self.chat_input.bind("<Return>", lambda event: self.send_chat())
-        ttk.Button(entry, text="Send", command=self.send_chat).pack(
+        self.send_chat_button = ttk.Button(entry, text="Send", command=self.send_chat)
+        self.send_chat_button.pack(
             side="right", padx=(6, 0)
         )
+        self.chat_model_notice = ttk.Label(right, text="")
+        self.chat_model_notice.pack(fill="x", padx=8, pady=(0, 6))
         self.chat_conversation_id = None
         self.refresh_conversations()
 
@@ -184,33 +207,130 @@ class FylgjaWindow:
 
     def _build_models(self):
         tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="Models")
+        self.notebook.add(tab, text="Model Management")
+        storage = ttk.Frame(tab)
+        storage.pack(fill="x", padx=8, pady=(8, 2))
+        ttk.Label(storage, text="Model storage:").pack(side="left")
+        self.model_storage_entry = ttk.Entry(storage)
+        self.model_storage_entry.pack(side="left", fill="x", expand=True, padx=6)
+        self.model_storage_entry.insert(
+            0, str(self.context.model_storage.directory)
+        )
+        ttk.Button(
+            storage, text="Browse", command=self.browse_model_storage
+        ).pack(side="left")
+        ttk.Button(
+            storage, text="Apply location", command=self.apply_model_storage
+        ).pack(side="left", padx=(6, 0))
+
         controls = ttk.Frame(tab)
-        controls.pack(fill="x", padx=8, pady=8)
-        ttk.Button(controls, text="Register .gguf", command=self.register_model).pack(
+        controls.pack(fill="x", padx=8, pady=6)
+        ttk.Button(controls, text="Import model", command=self.register_model).pack(
             side="left"
         )
-        ttk.Button(controls, text="Load selected", command=self.load_model).pack(
-            side="left", padx=6
+        self.validate_model_button = ttk.Button(
+            controls, text="Validate", command=self.validate_model
         )
-        ttk.Button(controls, text="Unload", command=self.unload_model).pack(side="left")
-        ttk.Button(
+        self.validate_model_button.pack(side="left", padx=4)
+        self.load_model_button = ttk.Button(
+            controls, text="Load", command=self.load_model
+        )
+        self.load_model_button.pack(side="left")
+        self.unload_model_button = ttk.Button(
+            controls, text="Unload", command=self.unload_model
+        )
+        self.unload_model_button.pack(side="left", padx=4)
+        self.remove_model_button = ttk.Button(
+            controls,
+            text="Remove registration",
+            command=self.remove_model_registration,
+        )
+        self.remove_model_button.pack(side="left")
+        self.delete_model_button = ttk.Button(
+            controls,
+            text="Delete model file",
+            command=self.delete_model_file,
+        )
+        self.delete_model_button.pack(side="left", padx=4)
+        self.reset_model_button = ttk.Button(
             controls,
             text="Reset registry",
             command=self.reset_model_registry,
-        ).pack(side="left", padx=6)
+        )
+        self.reset_model_button.pack(side="left")
+
         self.model_list = tk.Listbox(tab)
-        self.model_list.pack(fill="both", expand=True, padx=8, pady=8)
+        self.model_list.pack(fill="both", expand=True, padx=8, pady=(2, 4))
+        self.model_status_var = tk.StringVar()
+        ttk.Label(
+            tab,
+            textvariable=self.model_status_var,
+            anchor="w",
+            padding=(8, 2),
+        ).pack(fill="x")
         self.model_drop_hint = ttk.Label(
             tab,
-            text="Use Register .gguf to select a local model.",
+            text="Drop GGUF files here, or use Import model.",
             anchor="center",
             relief="groove",
             padding=8,
         )
-        self.model_drop_hint.pack(fill="x", padx=8, pady=(0, 8))
+        self.model_drop_hint.pack(fill="x", padx=8, pady=(2, 4))
         self._enable_model_file_drop()
+        self._build_model_runtime_controls(tab)
         self.refresh_models()
+
+    def _build_model_runtime_controls(self, tab):
+        frame = ttk.LabelFrame(tab, text="Local llama.cpp runtime")
+        frame.pack(fill="x", padx=8, pady=(2, 8))
+        ttk.Label(frame, text="llama-cli executable:").grid(
+            row=0, column=0, sticky="w", padx=4, pady=4
+        )
+        self.runtime_executable_entry = ttk.Entry(frame)
+        self.runtime_executable_entry.grid(
+            row=0, column=1, columnspan=4, sticky="ew", padx=4, pady=4
+        )
+        self.runtime_executable_entry.insert(
+            0, self.context.config.llama_executable or ""
+        )
+        ttk.Button(
+            frame,
+            text="Browse",
+            command=self.browse_llama_executable,
+        ).grid(row=0, column=5, padx=4, pady=4)
+        ttk.Button(
+            frame,
+            text="Apply executable",
+            command=self.apply_llama_executable,
+        ).grid(row=0, column=6, padx=4, pady=4)
+        fields = (
+            ("Context", "model_context_size"),
+            ("CPU threads", "model_threads"),
+            ("GPU layers", "model_gpu_layers"),
+            ("Generation limit", "model_generation_limit"),
+            ("Timeout (s)", "model_timeout_seconds"),
+        )
+        self.model_runtime_entries = {}
+        for column, (label, key) in enumerate(fields):
+            ttk.Label(frame, text=label).grid(
+                row=1, column=column, sticky="w", padx=4, pady=(4, 0)
+            )
+            entry = ttk.Entry(frame, width=9)
+            entry.grid(row=2, column=column, sticky="ew", padx=4, pady=(0, 4))
+            entry.insert(0, str(getattr(self.context.config, key)))
+            self.model_runtime_entries[key] = entry
+            frame.columnconfigure(column, weight=1)
+        ttk.Button(
+            frame,
+            text="Save runtime settings",
+            command=self.save_model_runtime_settings,
+        ).grid(row=1, column=len(fields), rowspan=2, padx=6, pady=4)
+        ttk.Button(
+            frame,
+            text="Runtime status",
+            command=self.show_model_runtime_status,
+        ).grid(row=1, column=len(fields) + 1, rowspan=2, padx=4, pady=4)
+        frame.columnconfigure(1, weight=1)
 
     def _enable_model_file_drop(self):
         try:
@@ -220,7 +340,7 @@ class FylgjaWindow:
             )
         except tk.TclError:
             self.model_drop_hint.configure(
-                text="Drag-and-drop support is unavailable; use Register .gguf."
+                text="Drag-and-drop support is unavailable; use Import model."
             )
             return
         self.model_drop_hint.configure(text="Drop one or more .gguf files here.")
@@ -236,74 +356,371 @@ class FylgjaWindow:
         return "break"
 
     def _register_model_files(self, paths):
-        errors = []
-        imported = 0
-        for path in paths:
-            try:
-                self.context.models.register(path)
-                imported += 1
-            except Exception as exc:
-                errors.append(f"{path}: {exc}")
-        self.refresh_models()
-        if errors:
-            messagebox.showerror(
-                "Model import failed",
-                "\n".join(errors),
-            )
-        elif imported:
-            messagebox.showinfo(
-                "Model import complete",
-                f"Registered {imported} local GGUF model(s).",
-            )
+        action = self._choose_model_import_action()
+        if action is None:
+            return
+        selected_paths = tuple(paths)
+
+        def import_files():
+            imported = []
+            errors = []
+            for path in selected_paths:
+                try:
+                    metadata = self.context.model_storage.import_model(
+                        path, action, self.context.models.register
+                    )
+                    imported.append(metadata["display_name"])
+                except Exception as exc:
+                    errors.append(f"{path}: {exc}")
+            return {"imported": imported, "errors": errors, "action": action}
+
+        self._start_model_operation(
+            "Importing local model(s)",
+            import_files,
+            self._report_import_result,
+        )
+
+    def _choose_model_import_action(self) -> str | None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Import model")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        ttk.Label(
+            dialog,
+            text="Choose how Fylgja should use the selected GGUF file(s):",
+            padding=12,
+        ).pack(fill="x")
+        choice = {"action": None}
+        buttons = ttk.Frame(dialog, padding=(12, 0, 12, 12))
+        buttons.pack(fill="x")
+        for label, action in (
+            ("Copy into storage", "copy"),
+            ("Move into storage", "move"),
+            ("Register in place", "register"),
+        ):
+            ttk.Button(
+                buttons,
+                text=label,
+                command=lambda selected=action: (
+                    choice.update(action=selected),
+                    dialog.destroy(),
+                ),
+            ).pack(fill="x", pady=2)
+        ttk.Button(
+            buttons, text="Cancel", command=dialog.destroy
+        ).pack(fill="x", pady=(6, 0))
+        dialog.wait_window()
+        return choice["action"]
 
     def refresh_models(self):
         self.model_list.delete(0, tk.END)
-        for row in self.context.models.list():
+        rows = self.context.models.list()
+        for row in rows:
             self.model_list.insert(
                 tk.END,
                 f"{row['model_id'][:12]} | {row['display_name']} | "
                 f"{row['compatibility']} | {row['file_location']}",
             )
+        if rows:
+            self.model_status_var.set(
+                f"{len(rows)} model(s) registered | "
+                f"Loaded: {self.context.models.active_model_id or 'None'}"
+            )
+        else:
+            self.model_status_var.set("No models installed.")
+        has_models = bool(rows)
+        for button in (
+            self.validate_model_button,
+            self.load_model_button,
+            self.remove_model_button,
+            self.delete_model_button,
+            self.reset_model_button,
+        ):
+            button.configure(state="normal" if has_models else "disabled")
+        self.unload_model_button.configure(
+            state="normal"
+            if self.context.models.active_model_id is not None
+            else "disabled"
+        )
+        self.refresh_status()
 
     def register_model(self):
-        path = filedialog.askopenfilename(
+        paths = filedialog.askopenfilenames(
             title="Select a GGUF model",
+            initialdir=str(self.context.model_storage.directory),
             filetypes=[("GGUF model", "*.gguf"), ("All files", "*")],
         )
-        if not path:
+        if not paths:
             return
-        try:
-            metadata = self.context.models.register(path)
-            messagebox.showinfo(
-                "Model registered",
-                f"{metadata['display_name']}\n"
-                f"Compatibility: {metadata['compatibility']}",
-            )
-        except Exception as exc:
-            messagebox.showerror("Model registration failed", str(exc))
-        self.refresh_models()
+        self._register_model_files(paths)
 
-    def load_model(self):
+    def _selected_model(self):
         selection = self.model_list.curselection()
         if not selection:
             messagebox.showerror("No model selected", "Select a registered model")
+            return None
+        rows = self.context.models.list()
+        if selection[0] >= len(rows):
+            messagebox.showerror("Model selection changed", "Refresh and select again")
+            return None
+        return dict(rows[selection[0]])
+
+    def _start_model_operation(self, title, operation, on_success):
+        if self._model_operation_active:
+            messagebox.showinfo(
+                "Model operation in progress",
+                "Wait for the current model operation to finish.",
+            )
             return
-        row = self.context.models.list()[selection[0]]
+        self._model_operation_active = True
+        self.model_status_var.set(f"{title}...")
+
+        def worker():
+            try:
+                result = operation()
+                item = (title, result, None, on_success)
+            except Exception as exc:
+                item = (title, None, exc, on_success)
+            self._model_results.put(item)
+            with self._model_workers_lock:
+                self._model_workers.discard(threading.current_thread())
+
+        thread = threading.Thread(target=worker, daemon=True)
+        with self._model_workers_lock:
+            self._model_workers.add(thread)
         try:
-            self.context.models.load(row["model_id"])
-            self.context.config.active_model_id = row["model_id"]
-            save_config(self.context.config)
-            self.context.chat.set_active_model(row["model_id"])
+            thread.start()
+        except RuntimeError as exc:
+            with self._model_workers_lock:
+                self._model_workers.discard(thread)
+            self._model_operation_active = False
+            self.model_status_var.set("Model operation could not be started")
+            messagebox.showerror(title, f"Could not start background operation: {exc}")
+
+    def _drain_model_results(self):
+        while True:
+            try:
+                title, result, error, on_success = self._model_results.get_nowait()
+            except queue.Empty:
+                break
+            self._model_operation_active = False
+            self.refresh_models()
+            if self._closing:
+                continue
+            if error is not None:
+                messagebox.showerror(title, str(error))
+                continue
+            try:
+                message, warning = on_success(result)
+            except Exception as exc:
+                messagebox.showerror(title, str(exc))
+                continue
+            if warning:
+                messagebox.showwarning(title, message)
+            else:
+                messagebox.showinfo(title, message)
+        if not self._closing:
+            self.root.after(50, self._drain_model_results)
+
+    @staticmethod
+    def _report_import_result(result):
+        imported = result["imported"]
+        errors = result["errors"]
+        message = f"Successfully registered {len(imported)} model(s)."
+        if imported:
+            message += "\n" + "\n".join(imported)
+        if errors:
+            message += "\n\nImport errors:\n" + "\n".join(errors)
+        return message, bool(errors)
+
+    def browse_model_storage(self):
+        directory = filedialog.askdirectory(
+            title="Choose model storage directory",
+            initialdir=self.model_storage_entry.get()
+            or str(self.context.model_storage.directory),
+            mustexist=False,
+        )
+        if directory:
+            self.model_storage_entry.delete(0, tk.END)
+            self.model_storage_entry.insert(0, directory)
+
+    def apply_model_storage(self):
+        try:
+            directory = self.context.set_model_storage_dir(
+                Path(self.model_storage_entry.get().strip())
+            )
         except Exception as exc:
-            messagebox.showerror("Model load failed", str(exc))
-        self.refresh_status()
+            messagebox.showerror("Model storage", str(exc))
+            return
+        self.model_storage_entry.delete(0, tk.END)
+        self.model_storage_entry.insert(0, str(directory))
+        messagebox.showinfo("Model storage", f"Storage location set to:\n{directory}")
+
+    def save_model_runtime_settings(self):
+        try:
+            values = {
+                key: int(entry.get().strip())
+                for key, entry in self.model_runtime_entries.items()
+            }
+            self.context.set_model_runtime_settings(
+                context_size=values["model_context_size"],
+                threads=values["model_threads"],
+                gpu_layers=values["model_gpu_layers"],
+                generation_limit=values["model_generation_limit"],
+                timeout_seconds=values["model_timeout_seconds"],
+            )
+        except Exception as exc:
+            messagebox.showerror("Runtime settings", str(exc))
+            return
+        messagebox.showinfo("Runtime settings", "Local runtime settings saved")
+
+    def browse_llama_executable(self):
+        executable = filedialog.askopenfilename(
+            title="Select llama.cpp CLI executable",
+            initialdir=str(Path.home()),
+        )
+        if executable:
+            self.runtime_executable_entry.delete(0, tk.END)
+            self.runtime_executable_entry.insert(0, executable)
+
+    def apply_llama_executable(self):
+        try:
+            self.context.set_model_runtime_executable(
+                self.runtime_executable_entry.get()
+            )
+        except Exception as exc:
+            messagebox.showerror("llama.cpp executable", str(exc))
+            return
+        messagebox.showinfo(
+            "llama.cpp executable",
+            "Runtime executable setting saved. Use Runtime status to inspect support.",
+        )
+
+    def show_model_runtime_status(self):
+        status = self.context.models.adapter.runtime_status()
+        messagebox.showinfo("Local runtime status", json.dumps(status, indent=2))
+
+    def validate_model(self):
+        row = self._selected_model()
+        if row is None:
+            return
+
+        def validate():
+            result = self.context.models.validate_inference(row["model_id"])
+            return result
+
+        def report(result):
+            metrics = json.dumps(result["metrics"], indent=2)
+            return (
+                f"Inference test passed for {result['display_name']}.\n"
+                f"Performance: {metrics or 'Not reported'}",
+                False,
+            )
+
+        self._start_model_operation("Validating model", validate, report)
+
+    def load_model(self):
+        row = self._selected_model()
+        if row is None:
+            return
+
+        def load():
+            previous_id = self.context.config.active_model_id
+            self.context.models.load(row["model_id"])
+            try:
+                self.context.config.active_model_id = row["model_id"]
+                save_config(self.context.config)
+            except Exception:
+                self.context.config.active_model_id = previous_id
+                self.context.models.unload()
+                if previous_id:
+                    self.context.models.load(previous_id)
+                raise
+            self.context.chat.set_active_model(row["model_id"])
+            return row["display_name"]
+
+        self._start_model_operation(
+            "Loading model",
+            load,
+            lambda name: (f"Model loaded and inference test passed:\n{name}", False),
+        )
 
     def unload_model(self):
-        self.context.models.unload()
-        self.context.config.active_model_id = None
-        save_config(self.context.config)
-        self.context.chat.set_active_model(None)
-        self.refresh_status()
+        def unload():
+            self.context.models.unload()
+            self.context.config.active_model_id = None
+            self.context.chat.set_active_model(None)
+            save_config(self.context.config)
+
+        self._start_model_operation(
+            "Unloading model",
+            unload,
+            lambda _result: ("The local model is unloaded.", False),
+        )
+
+    def remove_model_registration(self):
+        row = self._selected_model()
+        if row is None:
+            return
+        if not messagebox.askyesno(
+            "Remove model registration",
+            "Remove this model from Fylgja's registry? The physical model file "
+            "will not be deleted.",
+        ):
+            return
+
+        def remove():
+            if self.context.models.active_model_id == row["model_id"]:
+                self.context.models.unload()
+                self.context.config.active_model_id = None
+                self.context.chat.set_active_model(None)
+                save_config(self.context.config)
+            self.context.models.remove(row["model_id"])
+
+        self._start_model_operation(
+            "Removing model registration",
+            remove,
+            lambda _result: (
+                "Registration removed. The physical model file was retained.",
+                False,
+            ),
+        )
+
+    def delete_model_file(self):
+        row = self._selected_model()
+        if row is None:
+            return
+        if not messagebox.askyesno(
+            "Delete physical model file",
+            "Permanently delete this model file?\n\n"
+            f"{row['file_location']}\n\n"
+            "This cannot be undone. The model registration will also be removed.",
+        ):
+            return
+
+        def delete():
+            was_active = self.context.models.active_model_id == row["model_id"]
+            try:
+                path = self.context.model_storage.delete_registered_file(
+                    row["model_id"], self.context.models
+                )
+            except Exception:
+                if was_active and self.context.models.get(row["model_id"]) is None:
+                    self.context.config.active_model_id = None
+                    self.context.chat.set_active_model(None)
+                    save_config(self.context.config)
+                raise
+            if was_active:
+                self.context.config.active_model_id = None
+                self.context.chat.set_active_model(None)
+                save_config(self.context.config)
+            return f"The registration and physical model file were deleted:\n{path}"
+
+        self._start_model_operation(
+            "Deleting model file",
+            delete,
+            lambda result: (result, False),
+        )
 
     def reset_model_registry(self):
         if not messagebox.askyesno(
@@ -312,18 +729,19 @@ class FylgjaWindow:
             "GGUF files on disk will not be deleted.",
         ):
             return
-        try:
-            removed = self.context.reset_model_registry()
-        except Exception as exc:
-            messagebox.showerror("Model registry reset failed", str(exc))
-            self.refresh_models()
-            return
-        self.model_list.selection_clear(0, tk.END)
-        self.refresh_models()
-        self.refresh_status()
-        messagebox.showinfo(
-            "Model registry reset",
-            f"Removed {removed} model registration(s). GGUF files were not deleted.",
+
+        def report_reset(removed):
+            self.runtime_executable_entry.delete(0, tk.END)
+            self.runtime_executable_entry.insert(0, "")
+            return (
+                f"Removed {removed} model registration(s). GGUF files were not deleted.",
+                False,
+            )
+
+        self._start_model_operation(
+            "Resetting model registry",
+            self.context.reset_model_registry,
+            report_reset,
         )
 
     def _build_memory(self):
